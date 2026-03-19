@@ -1,6 +1,9 @@
 'use client';
 
 import { useEffect, useRef, useState, Fragment, type ReactNode } from "react";
+import { usePlayerLiveData } from "@/app/hooks/usePlayerLiveData";
+import { classifyTransition, computeOverallLevel } from "@/app/alerting/engine";
+import type { AthleteAlert, AthleteSnapshot, Level } from "@/app/alerting/types";
 
 // ─── Mock Data ───
 const ATHLETES = [
@@ -404,7 +407,22 @@ export default function TeamworksHub() {
 
   const [activeNav, setActiveNav] = useState("ai");
   const [collapsed, setCollapsed] = useState(false);
-  const [selectedAthlete, setSelectedAthlete] = useState<(typeof ATHLETES)[number] | null>(null);
+
+  const [isSimulationPlaying, setIsSimulationPlaying] = useState(false);
+  const { athletes: liveAthletes } = usePlayerLiveData({ intervalMs: 4000, enabled: isSimulationPlaying });
+  const [athletes, setAthletes] = useState<AthleteSnapshot[]>(() =>
+    ATHLETES.map((a) => ({
+      ...a,
+      // Keep the UI consistent with the threshold engine.
+      status: computeOverallLevel(a),
+    })),
+  );
+  const [selectedAthlete, setSelectedAthlete] = useState<AthleteSnapshot | null>(null);
+  const [sessionAlerts, setSessionAlerts] = useState<AthleteAlert[]>([]);
+  const [lastCheckAt, setLastCheckAt] = useState<number | null>(null);
+  const prevOverallLevelByAthleteIdRef = useRef<Record<number, Level>>({});
+  const rosterTopRef = useRef<HTMLDivElement | null>(null);
+  const [toastViewTargetAthleteId, setToastViewTargetAthleteId] = useState<number | null>(null);
   const [aiTab, setAiTab] = useState("briefing");
   const [messages, setMessages] = useState<Message[]>([
     { role: "assistant", content: `Good morning, Coach. Here's your AI briefing for today.\n\nI have real-time data across sleep, nutrition, soreness, and readiness for 8 active roster athletes.\n\nTry:\n• *"Pre-practice briefing"*\n• *"Who's flagged for fatigue?"*\n• *"Defensive unit status"*\n• *"Nutrition compliance report"*` },
@@ -415,8 +433,147 @@ export default function TeamworksHub() {
 
   useEffect(() => { chatEndRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages, isTyping]);
 
+  // Swap in live snapshots as they arrive.
+  useEffect(() => {
+    if (!liveAthletes.length) return;
+    setAthletes(liveAthletes);
+  }, [liveAthletes]);
+
+  // Generate alerts only on overall level threshold crossings.
+  useEffect(() => {
+    if (!athletes.length) return;
+
+    const newAlerts: AthleteAlert[] = [];
+
+    for (const a of athletes) {
+      const prev = prevOverallLevelByAthleteIdRef.current[a.id];
+      const next = a.status;
+
+      if (prev === undefined) {
+        prevOverallLevelByAthleteIdRef.current[a.id] = next;
+        continue;
+      }
+
+      if (prev === next) continue;
+
+      const severity = classifyTransition(prev, next);
+      if (severity) {
+        const id =
+          typeof crypto !== "undefined" && "randomUUID" in crypto
+            ? crypto.randomUUID()
+            : `${Date.now()}-${a.id}-${Math.random().toString(16).slice(2)}`;
+
+        newAlerts.push({
+          id,
+          athleteId: a.id,
+          athleteName: a.name,
+          athleteNumber: a.number,
+          athletePosition: a.position,
+          fromLevel: prev,
+          toLevel: next,
+          severity,
+          transitionAt: Date.now(),
+          acked: false,
+          metricsAtTransition: { readiness: a.readiness, soreness: a.soreness, sleep: a.sleep, nutrition: a.nutrition },
+          recommendationStatus: "pending",
+        });
+      }
+
+      prevOverallLevelByAthleteIdRef.current[a.id] = next;
+    }
+
+    if (newAlerts.length) setSessionAlerts((p) => [...p, ...newAlerts]);
+  }, [athletes]);
+
+  const recommendationFetchInFlightRef = useRef<Record<string, boolean>>({});
+
+  // Fetch AI recommendations once per alert.
+  useEffect(() => {
+    const pending = sessionAlerts.filter(a => a.recommendationStatus === "pending");
+    if (!pending.length) return;
+
+    const teamContext = JSON.stringify({ eventsToday: EVENTS_TODAY });
+
+    for (const a of pending) {
+      if (recommendationFetchInFlightRef.current[a.id]) continue;
+      recommendationFetchInFlightRef.current[a.id] = true;
+
+      (async () => {
+        try {
+          const res = await fetch("/api/alert/recommendation", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              athlete: {
+                id: a.athleteId,
+                name: a.athleteName,
+                position: a.athletePosition,
+                number: a.athleteNumber,
+                sleep: a.metricsAtTransition.sleep,
+                soreness: a.metricsAtTransition.soreness,
+                nutrition: a.metricsAtTransition.nutrition,
+                readiness: a.metricsAtTransition.readiness,
+              },
+              alert: {
+                severity: a.severity,
+                fromLevel: a.fromLevel,
+                toLevel: a.toLevel,
+                transitionAt: a.transitionAt,
+              },
+              context: teamContext,
+            }),
+          });
+
+          const data = (await res.json()) as { recommendation?: string; why?: string; error?: string };
+          if (!res.ok || !data.recommendation) throw new Error(data.error || "AI recommendation failed");
+
+          setSessionAlerts((prev) =>
+            prev.map((x) =>
+              x.id === a.id
+                ? {
+                    ...x,
+                    recommendationStatus: "ready",
+                    recommendation: {
+                      recommendation: data.recommendation!,
+                      why: typeof data.why === "string" ? data.why : undefined,
+                    },
+                  }
+                : x,
+            ),
+          );
+        } catch {
+          setSessionAlerts((prev) =>
+            prev.map((x) => (x.id === a.id ? { ...x, recommendationStatus: "error" } : x)),
+          );
+        } finally {
+          recommendationFetchInFlightRef.current[a.id] = false;
+        }
+      })();
+    }
+  }, [sessionAlerts]);
+
+  // Keep the detail panel in sync with the latest live snapshot.
+  useEffect(() => {
+    if (!selectedAthlete) return;
+    const updated = athletes.find(a => a.id === selectedAthlete.id);
+    if (updated) setSelectedAthlete(updated);
+  }, [athletes, selectedAthlete]);
+
+  // When the user clicks a toast action, switch to the roster tab and scroll it into view.
+  useEffect(() => {
+    if (toastViewTargetAthleteId === null) return;
+    if (activeNav !== "ai" || aiTab !== "roster") return;
+
+    const t = window.setTimeout(() => {
+      rosterTopRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      setToastViewTargetAthleteId(null);
+    }, 0);
+
+    return () => window.clearTimeout(t);
+  }, [toastViewTargetAthleteId, activeNav, aiTab]);
+
   const buildContext = () => {
-    const athletes = ATHLETES.map((a) => ({
+    const roster = athletes.map((a) => ({
       id: a.id,
       name: a.name,
       position: a.position,
@@ -431,7 +588,7 @@ export default function TeamworksHub() {
     return JSON.stringify(
       {
         date: new Date().toISOString(),
-        roster: athletes,
+        roster,
         eventsToday: EVENTS_TODAY,
         recentMessagesPreview: MESSAGES_PREVIEW,
       },
@@ -443,11 +600,39 @@ export default function TeamworksHub() {
   const handleSend = async (text?: string) => {
     const msg = (text || input).trim();
     if (!msg) return;
+    const lower = msg.toLowerCase();
+    const isChangeQuery = lower.includes("last check") && (lower.includes("changed") || lower.includes("what changed") || lower.includes("what's changed"));
+
     setMessages(p => [...p, { role: "user", content: msg }]);
     setInput("");
     setIsTyping(true);
 
     try {
+      const alertsSinceLastCheck = isChangeQuery
+        ? (() => {
+            const since = lastCheckAt ?? 0;
+            const relevant = sessionAlerts.filter(a => a.transitionAt > since);
+
+            if (!relevant.length) {
+              return "No threshold-crossing alerts since your last check.";
+            }
+
+            return relevant
+              .slice(-25)
+              .map(a => {
+                const timeLabel = new Date(a.transitionAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+                const rec =
+                  a.recommendationStatus === "ready" && a.recommendation
+                    ? a.recommendation.recommendation
+                    : a.recommendationStatus === "error"
+                      ? "Recommendation unavailable."
+                      : "Generating recommendation...";
+                return `- ${timeLabel}: ${a.athleteName} (#${a.athleteNumber}, ${a.athletePosition}) ${a.severity} (${a.fromLevel.toUpperCase()} → ${a.toLevel.toUpperCase()}). Metrics at transition: readiness ${a.metricsAtTransition.readiness}, soreness ${a.metricsAtTransition.soreness}/10, sleep ${a.metricsAtTransition.sleep}h, nutrition ${a.metricsAtTransition.nutrition}%. Recommendation: ${rec}`;
+              })
+              .join("\n");
+          })()
+        : undefined;
+
       const nextMessages = [...messages, { role: "user" as const, content: msg }];
       const res = await fetch("/api/ai", {
         method: "POST",
@@ -455,6 +640,7 @@ export default function TeamworksHub() {
         body: JSON.stringify({
           messages: nextMessages,
           context: buildContext(),
+          alertsSinceLastCheck,
         }),
       });
 
@@ -464,6 +650,7 @@ export default function TeamworksHub() {
       }
 
       setMessages((p) => [...p, { role: "assistant", content: data.content! }]);
+      if (isChangeQuery) setLastCheckAt(Date.now());
     } catch (e) {
       const errMsg = e instanceof Error ? e.message : "Unknown error";
       setMessages((p) => [
@@ -478,10 +665,11 @@ export default function TeamworksHub() {
     }
   };
 
-  const greenCount = ATHLETES.filter(a => a.status === "green").length;
-  const yellowCount = ATHLETES.filter(a => a.status === "yellow").length;
-  const redCount = ATHLETES.filter(a => a.status === "red").length;
-  const avgReadiness = Math.round(ATHLETES.reduce((s, a) => s + a.readiness, 0) / ATHLETES.length);
+  const greenCount = athletes.filter(a => a.status === "green").length;
+  const yellowCount = athletes.filter(a => a.status === "yellow").length;
+  const redCount = athletes.filter(a => a.status === "red").length;
+  const avgReadiness = Math.round(athletes.reduce((s, a) => s + a.readiness, 0) / Math.max(athletes.length, 1));
+  const criticalUnackedCount = sessionAlerts.filter(a => !a.acked && a.severity === "Critical").length;
 
   const sidebarW = collapsed ? 60 : 220;
 
@@ -494,7 +682,7 @@ export default function TeamworksHub() {
     { id: "videos", icon: Icons.videos, label: "Videos" },
     { id: "profiles", icon: Icons.profiles, label: "Profiles" },
     { id: "travel", icon: Icons.travel, label: "Travel" },
-    { id: "ai", icon: Icons.ai, label: "AI Briefing", isNew: true },
+    { id: "ai", icon: Icons.ai, label: "AI Briefing", isNew: true, badge: criticalUnackedCount ? String(criticalUnackedCount) : undefined },
   ] as const;
 
   // ─── Dashboard Content ───
@@ -590,6 +778,30 @@ export default function TeamworksHub() {
       {aiTab === "roster" ? (
         /* ─── Readiness Overview Tab ─── */
         <div>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, marginBottom: 12 }}>
+            <div>
+              <div style={{ fontSize: 14.5, fontWeight: 800, color: "#1A2236", marginBottom: 4 }}>Live Simulation</div>
+              <div style={{ fontSize: 12.5, color: "#5E6C84" }}>
+                {isSimulationPlaying ? "Running (polling live data)..." : "Paused (no updates)"} 
+              </div>
+            </div>
+            <button
+              onClick={() => setIsSimulationPlaying(p => !p)}
+              style={{
+                padding: "10px 14px",
+                borderRadius: 12,
+                border: "1px solid #E2E5EA",
+                backgroundColor: isSimulationPlaying ? "#F4F5F7" : "#0052CC",
+                color: isSimulationPlaying ? "#1A2236" : "#fff",
+                cursor: "pointer",
+                fontSize: 12.5,
+                fontWeight: 800,
+                letterSpacing: "-0.01em",
+              }}
+            >
+              {isSimulationPlaying ? "Pause" : "Play"}
+            </button>
+          </div>
           {/* Metric Cards */}
           <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 12, marginBottom: 20 }}>
             {[
@@ -605,7 +817,7 @@ export default function TeamworksHub() {
             ))}
           </div>
           {/* Roster Table */}
-          <div style={{ backgroundColor: "#fff", borderRadius: 10, border: "1px solid #E2E5EA", overflow: "hidden" }}>
+          <div ref={rosterTopRef} style={{ backgroundColor: "#fff", borderRadius: 10, border: "1px solid #E2E5EA", overflow: "hidden" }}>
             <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13.5 }}>
               <thead>
                 <tr style={{ borderBottom: "1px solid #E2E5EA" }}>
@@ -615,7 +827,7 @@ export default function TeamworksHub() {
                 </tr>
               </thead>
               <tbody>
-                {ATHLETES.map(a => (
+                {athletes.map(a => (
                   <tr key={a.id} onClick={() => setSelectedAthlete(selectedAthlete?.id === a.id ? null : a)} style={{ borderBottom: "1px solid #F4F5F7", cursor: "pointer", backgroundColor: selectedAthlete?.id === a.id ? "#F4F8FF" : "transparent", transition: "background-color 0.12s" }}>
                     <td style={{ padding: "12px 14px", fontWeight: 600, color: "#1A2236" }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
@@ -668,6 +880,75 @@ export default function TeamworksHub() {
               <div style={{ padding: 14, backgroundColor: "#FAFBFC", borderRadius: 8, border: "1px solid #E9ECEF", fontSize: 13.5, color: "#1A2236", lineHeight: 1.6 }}>
                 <span style={{ fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em", color: "#8993A4" }}>AI Notes: </span>
                 {selectedAthlete.notes}
+              </div>
+
+              <div style={{ marginTop: 14 }}>
+                <div style={{ fontSize: 11, fontWeight: 900, textTransform: "uppercase", letterSpacing: "0.06em", color: "#8993A4", marginBottom: 10 }}>
+                  Recent Alerts
+                </div>
+
+                {(() => {
+                  const recent = sessionAlerts
+                    .filter(x => x.athleteId === selectedAthlete.id)
+                    .slice(-5)
+                    .reverse();
+
+                  if (!recent.length) {
+                    return (
+                      <div style={{ padding: 12, borderRadius: 10, backgroundColor: "#F4F5F7", border: "1px solid #E2E5EA", color: "#5E6C84", fontSize: 12.5 }}>
+                        No threshold-crossing alerts yet in this session.
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                      {recent.map((al) => {
+                        const isCritical = al.severity === "Critical";
+                        const accent = isCritical ? "#E5484D" : al.severity === "Warning" ? "#FF991F" : "#00875A";
+                        const bg = isCritical ? "#FFEBE6" : al.severity === "Warning" ? "#FFFAE6" : "#E3FCEF";
+                        const border = isCritical ? "rgba(229,72,77,0.35)" : al.severity === "Warning" ? "rgba(255,153,31,0.35)" : "rgba(0,135,90,0.25)";
+
+                        const timeLabel = new Date(al.transitionAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+                        const recText =
+                          al.recommendationStatus === "ready" && al.recommendation
+                            ? al.recommendation.recommendation
+                            : al.recommendationStatus === "error"
+                              ? "Recommendation unavailable."
+                              : "Generating recommendation...";
+
+                        return (
+                          <div key={al.id} style={{ borderRadius: 12, padding: 12, backgroundColor: bg, border: `1px solid ${border}` }}>
+                            <div style={{ display: "flex", justifyContent: "space-between", gap: 12, alignItems: "flex-start" }}>
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: 11, fontWeight: 900, textTransform: "uppercase", letterSpacing: "0.06em", color: accent }}>
+                                  {al.severity}
+                                </div>
+                                <div style={{ fontSize: 12.5, color: "#5E6C84", marginTop: 3 }}>
+                                  {timeLabel} • {al.fromLevel.toUpperCase()} → {al.toLevel.toUpperCase()}
+                                </div>
+                              </div>
+                              {al.acked ? (
+                                <span style={{ fontSize: 11, fontWeight: 800, color: "#5E6C84", backgroundColor: "#fff", border: "1px solid #E2E5EA", padding: "4px 8px", borderRadius: 10 }}>
+                                  Acknowledged
+                                </span>
+                              ) : null}
+                            </div>
+
+                            <div style={{ marginTop: 8, fontSize: 12.5, lineHeight: 1.45, color: "#1A2236" }}>
+                              {recText}
+                              {al.recommendationStatus === "ready" && al.recommendation?.why ? (
+                                <div style={{ fontSize: 12, color: "#5E6C84", marginTop: 6 }}>
+                                  <em>{al.recommendation.why}</em>
+                                </div>
+                              ) : null}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
               </div>
             </div>
           )}
@@ -739,6 +1020,7 @@ export default function TeamworksHub() {
         @keyframes twFadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
         @keyframes twBounce { 0%,60%,100% { transform: translateY(0); } 30% { transform: translateY(-4px); } }
         @keyframes twPulse { 0%,100% { opacity: 1; } 50% { opacity: .5; } }
+        @keyframes twToastIn { from { opacity: 0; transform: translate(10px, -10px); } to { opacity: 1; transform: translate(0,0); } }
         input::placeholder { color: #B3BAC5; }
         * { box-sizing: border-box; }
         ::-webkit-scrollbar { width: 5px; }
@@ -746,6 +1028,116 @@ export default function TeamworksHub() {
         ::-webkit-scrollbar-thumb { background: #D5DAE1; border-radius: 3px; }
         button:hover { filter: brightness(0.97); }
       `}</style>
+
+      {/* ─── Toasts (Critical/Warning) ─── */}
+      <div style={{
+        position: "fixed",
+        top: 16,
+        right: 16,
+        zIndex: 9999,
+        display: "flex",
+        flexDirection: "column",
+        gap: 12,
+        width: 360,
+        pointerEvents: "none",
+      }}>
+        {sessionAlerts
+          .filter(a => !a.acked && (a.severity === "Critical" || a.severity === "Warning"))
+          .slice(-4)
+          .reverse()
+          .map((a) => {
+            const isCritical = a.severity === "Critical";
+            const accent = isCritical ? "#E5484D" : "#FF991F";
+            const bg = isCritical ? "#FFEBE6" : "#FFFAE6";
+            const border = isCritical ? "rgba(229,72,77,0.35)" : "rgba(255,153,31,0.35)";
+            const transitionText = `${a.fromLevel.toUpperCase()} → ${a.toLevel.toUpperCase()}`;
+            const recText =
+              a.recommendationStatus === "ready" && a.recommendation
+                ? a.recommendation.recommendation
+                : a.recommendationStatus === "error"
+                  ? "Recommendation unavailable."
+                  : "Generating recommendation...";
+
+            return (
+              <div
+                key={a.id}
+                style={{
+                  pointerEvents: "auto",
+                  animation: "twToastIn 0.25s ease",
+                  backgroundColor: bg,
+                  border: `1px solid ${border}`,
+                  borderRadius: 12,
+                  padding: 14,
+                  boxShadow: "0 14px 35px rgba(0,0,0,0.10)",
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12, marginBottom: 8 }}>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 11, fontWeight: 900, textTransform: "uppercase", letterSpacing: "0.06em", color: accent }}>
+                      {a.severity}
+                    </div>
+                    <div style={{ fontSize: 13.5, fontWeight: 800, color: "#1A2236", marginTop: 4, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {a.athleteName} (#{a.athleteNumber})
+                    </div>
+                    <div style={{ fontSize: 12.5, color: "#5E6C84", marginTop: 3 }}>
+                      {transitionText}
+                    </div>
+                  </div>
+                </div>
+
+                <div style={{ fontSize: 12.5, color: "#1A2236", lineHeight: 1.4, marginBottom: 10 }}>
+                  {recText}
+                  {a.recommendationStatus === "ready" && a.recommendation?.why ? (
+                    <div style={{ fontSize: 12, color: "#5E6C84", marginTop: 6 }}>
+                      <em>{a.recommendation.why}</em>
+                    </div>
+                  ) : null}
+                </div>
+
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    onClick={() => {
+                      const updated = athletes.find(x => x.id === a.athleteId);
+                      if (updated) setSelectedAthlete(updated);
+                      setToastViewTargetAthleteId(a.athleteId);
+                      setActiveNav("ai");
+                      setAiTab("roster");
+                    }}
+                    style={{
+                      padding: "7px 10px",
+                      borderRadius: 10,
+                      fontSize: 12.5,
+                      fontWeight: 700,
+                      border: `1px solid ${border}`,
+                      backgroundColor: "#fff",
+                      cursor: "pointer",
+                      color: "#1A2236",
+                    }}
+                  >
+                    View in Roster
+                  </button>
+                  <button
+                    onClick={() => {
+                      setSessionAlerts(prev => prev.map(x => (x.id === a.id ? { ...x, acked: true } : x)));
+                    }}
+                    style={{
+                      padding: "7px 10px",
+                      borderRadius: 10,
+                      fontSize: 12.5,
+                      fontWeight: 800,
+                      border: "none",
+                      backgroundColor: accent,
+                      cursor: "pointer",
+                      color: "#fff",
+                    }}
+                  >
+                    Acknowledge
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+      </div>
 
       {/* ═══ LEFT SIDEBAR ═══ */}
       <div style={{

@@ -5,9 +5,10 @@ type ChatMessage = { role: "user" | "assistant"; content: string };
 
 export async function POST(req: Request) {
   try {
-    const { messages, context } = (await req.json()) as {
+    const { messages, context, alertsSinceLastCheck } = (await req.json()) as {
       messages?: ChatMessage[];
       context?: string;
+      alertsSinceLastCheck?: string;
     };
 
     if (!process.env.ANTHROPIC_API_KEY) {
@@ -29,8 +30,10 @@ export async function POST(req: Request) {
       "You are the Teamworks AI Briefing assistant for a football coaching staff.",
       "Be concise, action-oriented, and specific. Use bullet points when helpful.",
       "When the user asks about readiness, fatigue, nutrition, defense, or practice planning, reference the provided roster/schedule context.",
+      "When the user asks what changed since their last check, summarize the provided `alertsSinceLastCheck` and turn it into actionable next steps.",
       "If you are missing required context, ask 1-2 targeted follow-up questions.",
       context ? `\nContext:\n${context}` : "",
+      alertsSinceLastCheck ? `\nAlertsSinceLastCheck:\n${alertsSinceLastCheck}` : "",
     ].join("\n");
 
     const resp = await anthropic.messages.create({
